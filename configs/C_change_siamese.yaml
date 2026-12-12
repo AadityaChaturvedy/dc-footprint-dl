@@ -1,0 +1,9 @@
+run_name: C_change_siamese
+task: module_c
+zarr_path: /content/drive/MyDrive/dc-footprint-dl/cube/grid10_temporal.zarr
+output_dir: /content/drive/MyDrive/dc-footprint-dl/outputs/C_change_siamese
+device: auto
+seed: 42
+batch_size: 4
+epochs: 30
+lr: 0.0003

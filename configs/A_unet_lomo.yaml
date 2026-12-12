@@ -1,0 +1,15 @@
+run_name: A_unet_lomo
+task: module_a_torch
+zarr_path: /content/drive/MyDrive/dc-footprint-dl/cube/grid30.zarr
+output_dir: /content/drive/MyDrive/dc-footprint-dl/outputs/A_unet_lomo
+cv_mode: lomo
+device: auto
+seed: 42
+encoder: timm_resnet50
+pretrained: true
+in_chans: 16
+met_dim: 8
+batch_size: 16
+epochs: 40
+lr: 0.0003
+beta_nll: 0.5

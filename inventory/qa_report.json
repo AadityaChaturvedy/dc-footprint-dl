@@ -1,0 +1,23 @@
+{
+  "n_dcs": 70,
+  "n_dcs_with_mw": 38,
+  "n_dcs_with_comm_year": 70,
+  "n_hard_negatives": 344,
+  "geometry_quality_counts": {
+    "open_buildings_v3": 67,
+    "point_buffer_needs_qa": 3
+  },
+  "metro_counts": {
+    "Mumbai_MMR": 18,
+    "Delhi_NCR": 14,
+    "Chennai": 11,
+    "Tier2_Other": 10,
+    "Kolkata": 5,
+    "Hyderabad": 4,
+    "Bengaluru": 4,
+    "Pune": 2,
+    "Ahmedabad": 2
+  },
+  "issues": [],
+  "qa_passed": true
+}

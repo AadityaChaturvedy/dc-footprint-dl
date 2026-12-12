@@ -1,0 +1,7 @@
+run_name: A_lgbm
+task: module_a_lgbm
+zarr_path: data/dev_cube/grid30.zarr
+output_dir: outputs/A_lgbm
+seed: 42
+n_estimators: 300
+max_pixels: 200000

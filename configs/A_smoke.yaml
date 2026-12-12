@@ -1,0 +1,15 @@
+run_name: A_smoke
+task: module_a_torch
+zarr_path: data/dev_cube/grid30.zarr
+output_dir: outputs/A_smoke
+cv_mode: single
+device: auto
+seed: 42
+encoder: scratch
+in_chans: 16
+met_dim: 8
+base_ch: 16
+batch_size: 4
+epochs: 5
+lr: 0.0005
+beta_nll: 0.5

@@ -1,0 +1,17 @@
+run_name: B_detector_resnet50
+task: module_b
+zarr_path: /content/drive/MyDrive/dc-footprint-dl/cube/grid10.zarr
+output_dir: /content/drive/MyDrive/dc-footprint-dl/outputs/B_detector_resnet50
+device: auto
+seed: 42
+encoder: timm_resnet50
+batch_size: 8
+epochs: 40
+lr: 0.0003
+modalities:
+  use_s2: true
+  use_s1: true
+  use_dw: true
+  use_ob: true
+  use_alphaearth: false
+  use_aux: true
