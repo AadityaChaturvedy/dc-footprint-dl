@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import logging
 import math
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -191,6 +193,9 @@ def _assemble_chip_targets(mode: str) -> gpd.GeoDataFrame:
             seed=42,
         )
         all_rows = [dc_sub, neg_sub, ctrl_sub, bg_sub[["chip_id", "metro", "latitude", "longitude", "geometry", "population"]]]
+    elif mode == "medium":
+        bg_med = sample_background_chips(dc_gdf, n_per_metro=50, seed=42)
+        all_rows = [dc_rows, neg_rows, ctrl_rows, bg_med[["chip_id", "metro", "latitude", "longitude", "geometry", "population"]]]
     else:
         bg_full = sample_background_chips(dc_gdf, n_per_metro=500, seed=42)
         all_rows = [dc_rows, neg_rows, ctrl_rows, bg_full[["chip_id", "metro", "latitude", "longitude", "geometry", "population"]]]
@@ -210,6 +215,7 @@ def export_grid30(
     end_date: str = "2024-12-31",
     size_px: int = 128,
     scale_m: float = 30.0,
+    workers: int = 1,
 ) -> Path:
     """Export Grid-30 Zarr store (`grid30.zarr`) for Module A counterfactual modelling."""
     ee = require_gee()
@@ -238,10 +244,12 @@ def export_grid30(
         root.attrs["scale_m"] = scale_m
 
     existing = {str(x) for x in root["chip_id"][:] if str(x)}
-    for idx, row in targets.iterrows():
+    write_lock = threading.Lock()
+    todo = [(idx, row) for idx, row in targets.iterrows() if str(row["chip_id"]) not in existing]
+
+    def _export_one_grid30(item: tuple[int, Any]) -> None:
+        idx, row = item
         cid = str(row["chip_id"])
-        if cid in existing:
-            continue
         lat, lon = float(row["latitude"]), float(row["longitude"])
         logger.info("[grid30 %d/%d] %s (%s, %.4f, %.4f)", idx + 1, n_total, cid, row["population"], lat, lon)
         try:
@@ -267,18 +275,26 @@ def export_grid30(
             else:
                 parcel_mask = np.zeros((size_px, size_px), dtype=np.uint8)
 
-            root["chip_id"][idx] = cid
-            root["population"][idx] = str(row["population"])
-            root["metro"][idx] = str(row["metro"])
-            root["latlon"][idx] = np.array([lat, lon], dtype=np.float32)
-            root["surf"][idx] = surf
-            root["lst_c"][idx] = lst_c
-            root["valid_mask"][idx] = valid_mask
-            root["dc_exclusion_mask"][idx] = excl_mask
-            root["parcel_mask"][idx] = parcel_mask
-            root["met"][idx] = met_vec
+            with write_lock:
+                root["chip_id"][idx] = cid
+                root["population"][idx] = str(row["population"])
+                root["metro"][idx] = str(row["metro"])
+                root["latlon"][idx] = np.array([lat, lon], dtype=np.float32)
+                root["surf"][idx] = surf
+                root["lst_c"][idx] = lst_c
+                root["valid_mask"][idx] = valid_mask
+                root["dc_exclusion_mask"][idx] = excl_mask
+                root["parcel_mask"][idx] = parcel_mask
+                root["met"][idx] = met_vec
         except SourceDataUnavailable as exc:
             logger.error("[grid30] Skipping %s: %s", cid, exc)
+
+    if workers > 1 and len(todo) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_export_one_grid30, todo))
+    else:
+        for item in todo:
+            _export_one_grid30(item)
 
     logger.info("Grid-30 Zarr export finished -> %s", zarr_path)
     return zarr_path
@@ -290,6 +306,7 @@ def export_grid10(
     year: int = 2023,
     size_px: int = 256,
     scale_m: float = 10.0,
+    workers: int = 1,
 ) -> Path:
     """Export Grid-10 Zarr store (`grid10.zarr`) for Module B detection & segmentation."""
     ee = require_gee()
@@ -304,6 +321,9 @@ def export_grid10(
 
     if mode == "dev":
         targets = pd.concat([dc_rows.head(4), neg_rows.head(4)], ignore_index=True)
+    elif mode == "medium":
+        bg_rows = sample_background_chips(dc_gdf, n_per_metro=5, seed=101)[["chip_id", "metro", "latitude", "longitude", "geometry", "population"]]
+        targets = pd.concat([dc_rows, neg_rows.head(120), bg_rows], ignore_index=True)
     else:
         bg_rows = sample_background_chips(dc_gdf, n_per_metro=60, seed=101)[["chip_id", "metro", "latitude", "longitude", "geometry", "population"]]
         targets = pd.concat([dc_rows, neg_rows, bg_rows], ignore_index=True)
@@ -332,11 +352,12 @@ def export_grid10(
 
     sub_m = sub_gdf.to_crs("EPSG:3857") if not sub_gdf.empty else None
     existing = {str(x) for x in root["chip_id"][:] if str(x)}
+    write_lock = threading.Lock()
+    todo = [(idx, row) for idx, row in targets.iterrows() if str(row["chip_id"]) not in existing]
 
-    for idx, row in targets.iterrows():
+    def _export_one_grid10(item: tuple[int, Any]) -> None:
+        idx, row = item
         cid = str(row["chip_id"])
-        if cid in existing:
-            continue
         lat, lon = float(row["latitude"]), float(row["longitude"])
         logger.info("[grid10 %d/%d] %s (%s)", idx + 1, n_total, cid, row["population"])
         try:
@@ -385,18 +406,26 @@ def export_grid10(
             dc_mask = _rasterize_parcel(dc_gdf, meta, value=2)
             label = np.where(dc_mask == 2, 2, neg_mask).astype(np.uint8)
 
-            root["chip_id"][idx] = cid
-            root["population"][idx] = str(row["population"])
-            root["metro"][idx] = str(row["metro"])
-            root["s2"][idx] = core_arr[:10]
-            root["s1"][idx] = core_arr[10:12]
-            root["dynamic_world"][idx] = core_arr[12:21]
-            root["ob_height"][idx] = core_arr[21:23]
-            root["aux"][idx] = np.concatenate([core_arr[23:25], dist_band], axis=0)
-            root["alphaearth"][idx] = ae_arr
-            root["label"][idx] = label
+            with write_lock:
+                root["chip_id"][idx] = cid
+                root["population"][idx] = str(row["population"])
+                root["metro"][idx] = str(row["metro"])
+                root["s2"][idx] = core_arr[:10]
+                root["s1"][idx] = core_arr[10:12]
+                root["dynamic_world"][idx] = core_arr[12:21]
+                root["ob_height"][idx] = core_arr[21:23]
+                root["aux"][idx] = np.concatenate([core_arr[23:25], dist_band], axis=0)
+                root["alphaearth"][idx] = ae_arr
+                root["label"][idx] = label
         except SourceDataUnavailable as exc:
             logger.error("[grid10] Skipping %s: %s", cid, exc)
+
+    if workers > 1 and len(todo) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_export_one_grid10, todo))
+    else:
+        for item in todo:
+            _export_one_grid10(item)
 
     logger.info("Grid-10 Zarr export finished -> %s", zarr_path)
     return zarr_path
@@ -408,18 +437,19 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("export")
     e.add_argument("--grid", choices=("grid30", "grid10"), required=True)
-    e.add_argument("--mode", choices=("dev", "full"), default="dev")
+    e.add_argument("--mode", choices=("dev", "medium", "full"), default="dev")
     e.add_argument("--output-dir", default="data/dev_cube")
     e.add_argument("--ee-project", default=None)
+    e.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
 
     if not init_gee(project_id=args.ee_project):
         raise SystemExit("Google Earth Engine initialization failed.")
     out_dir = Path(args.output_dir)
     if args.grid == "grid30":
-        export_grid30(out_dir, mode=args.mode)
+        export_grid30(out_dir, mode=args.mode, workers=args.workers)
     else:
-        export_grid10(out_dir, mode=args.mode)
+        export_grid10(out_dir, mode=args.mode, workers=args.workers)
 
 
 if __name__ == "__main__":

@@ -287,10 +287,16 @@ def _train_module_c(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     return {"module": "C_change", "history": history}
 
 
-def run_from_config(cfg_path: Path, zarr_override: str | None = None) -> dict[str, Any]:
+def run_from_config(
+    cfg_path: Path,
+    zarr_override: str | None = None,
+    output_dir_override: str | None = None,
+) -> dict[str, Any]:
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if zarr_override:
         cfg["zarr_path"] = zarr_override
+    if output_dir_override:
+        cfg["output_dir"] = output_dir_override
     set_seed(int(cfg.get("seed", 42)))
     device = select_device(str(cfg.get("device", "auto")))
     run_name = cfg.get("run_name", cfg_path.stem)
@@ -319,8 +325,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train dcfp modules from YAML config")
     parser.add_argument("config", type=Path)
     parser.add_argument("--zarr", default=None, help="Optional override for zarr_path")
+    parser.add_argument("--output-dir", default=None, help="Optional override for output_dir")
     args = parser.parse_args()
-    run_from_config(args.config, zarr_override=args.zarr)
+    run_from_config(args.config, zarr_override=args.zarr, output_dir_override=args.output_dir)
 
 
 if __name__ == "__main__":

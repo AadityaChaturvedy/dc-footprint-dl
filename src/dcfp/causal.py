@@ -121,6 +121,7 @@ def run_staggered_event_study(
 ) -> dict[str, Any]:
     """Gardner (2022) two-stage staggered DiD (`did2s`) + dynamic event study via `pyfixest`."""
     df = panel_df.dropna(subset=[unit_col, time_col, outcome_col]).copy()
+    df["_unit_id"] = pd.factorize(df[unit_col])[0].astype("int64")
     df[time_col] = df[time_col].astype(int)
     # Never-treated units have NaN or <=0 / >=9999 in treat_year_col -> encode rel_year = -999
     has_treat = df[treat_year_col].notna()
@@ -132,7 +133,7 @@ def run_staggered_event_study(
     if df[unit_col].nunique() < 4 or len(df) < 20 or int(df["post"].sum()) < 3:
         return {"outcome": outcome_col, "status": "insufficient_observations", "n_obs": int(len(df))}
 
-    first_stage = f"~ 0 | {unit_col} + {time_col}"
+    first_stage = f"~ 0 | _unit_id + {time_col}"
 
     # 1. Static post-commissioning ATT via Gardner did2s
     fit_static = pf.did2s(
@@ -141,7 +142,7 @@ def run_staggered_event_study(
         first_stage=first_stage,
         second_stage="~ post",
         treatment="post",
-        cluster=unit_col,
+        cluster="_unit_id",
     )
     tidy_s = fit_static.tidy().loc["post"]
     att = float(tidy_s["Estimate"])
@@ -155,7 +156,7 @@ def run_staggered_event_study(
         first_stage=first_stage,
         second_stage="~ i(rel_year, ref=-1)",
         treatment="post",
-        cluster=unit_col,
+        cluster="_unit_id",
     )
     tidy_ev = fit_ev.tidy()
     ev_rows = []
