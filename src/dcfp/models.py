@@ -56,6 +56,79 @@ class _FiLMDecoderStage(nn.Module):
         return self.film(h, cond)
 
 
+class _LoRALinear(nn.Module):
+    """Low-rank adapter wrapping a frozen nn.Linear layer (Hu et al., 2022)."""
+
+    def __init__(self, base: nn.Linear, r: int = 8, alpha: float | None = None):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.lora_a = nn.Linear(base.in_features, r, bias=False)
+        self.lora_b = nn.Linear(r, base.out_features, bias=False)
+        nn.init.zeros_(self.lora_b.weight)
+        self.scale = float(alpha if alpha is not None else 2 * r) / float(r)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.lora_b(self.lora_a(x)) * self.scale
+
+
+def _inject_lora(
+    module: nn.Module,
+    r: int,
+    target_names: tuple[str, ...] = ("qkv", "proj", "q_proj", "k_proj", "v_proj"),
+) -> int:
+    """Freeze `module` and replace matching Linear attention layers with LoRA adapters."""
+    for p in module.parameters():
+        p.requires_grad_(False)
+    if r <= 0:
+        return 0
+    count = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, nn.Linear) and name in target_names:
+            setattr(module, name, _LoRALinear(child, r=r))
+            count += 1
+        elif not isinstance(child, _LoRALinear):
+            count += _inject_lora(child, r=r, target_names=target_names)
+    return count
+
+
+def _build_resnet50_backbone(encoder: str, in_chans: int, pretrained: bool) -> nn.Module:
+    """Build ResNet-50 multi-scale backbone with optional ImageNet or SSL4EO-S12 weights."""
+    import timm
+
+    if encoder == "ssl4eo_resnet50":
+        try:
+            from torchgeo.models import ResNet50_Weights, resnet50
+        except ImportError as exc:
+            raise ImportError(
+                "ssl4eo_resnet50 requires `torchgeo` (install `pip install -e '.[gfm]'`)."
+            ) from exc
+
+    backbone = timm.create_model(
+        "resnet50",
+        pretrained=(pretrained and encoder == "timm_resnet50"),
+        features_only=True,
+        in_chans=in_chans,
+        out_indices=(0, 1, 2, 3),
+    )
+    if encoder == "ssl4eo_resnet50" and pretrained:
+        ssl_sd = resnet50(weights=ResNet50_Weights.SENTINEL2_ALL_MOCO).state_dict()
+        bb_sd = backbone.state_dict()
+        for k, v in bb_sd.items():
+            if k != "conv1.weight" and k in ssl_sd and ssl_sd[k].shape == v.shape:
+                bb_sd[k] = ssl_sd[k].to(dtype=v.dtype)
+        if "conv1.weight" in ssl_sd and "conv1.weight" in bb_sd:
+            w13 = ssl_sd["conv1.weight"]
+            c13 = w13.shape[1]
+            reps = (in_chans + c13 - 1) // c13
+            bb_sd["conv1.weight"] = (w13.repeat(1, reps, 1, 1)[:, :in_chans] * (float(c13) / float(in_chans))).to(
+                dtype=bb_sd["conv1.weight"].dtype
+            )
+        backbone.load_state_dict(bb_sd, strict=True)
+    return backbone
+
+
 class CounterfactualUNet(nn.Module):
     """Module A: Met-conditioned heteroscedastic U-Net predicting `(mu, logvar)` of LST (°C)."""
 
@@ -90,22 +163,7 @@ class CounterfactualUNet(nn.Module):
             self.dec1 = _FiLMDecoderStage(c2, c1, c1, cond_dim)
             out_ch = c1
         elif encoder in ("timm_resnet50", "ssl4eo_resnet50"):
-            import timm
-
-            if encoder == "ssl4eo_resnet50":
-                try:
-                    from torchgeo.models import ResNet50_Weights, resnet50  # noqa: F401
-                except ImportError as exc:
-                    raise ImportError(
-                        "ssl4eo_resnet50 requires `torchgeo` (install `pip install -e '.[gfm]'`)."
-                    ) from exc
-            self.backbone = timm.create_model(
-                "resnet50",
-                pretrained=pretrained,
-                features_only=True,
-                in_chans=in_chans,
-                out_indices=(0, 1, 2, 3),
-            )
+            self.backbone = _build_resnet50_backbone(encoder, in_chans, pretrained)
             f_ch = self.backbone.feature_info.channels()  # [64, 256, 512, 1024]
             self.dec3 = _FiLMDecoderStage(f_ch[3], f_ch[2], 256, cond_dim)
             self.dec2 = _FiLMDecoderStage(256, f_ch[1], 128, cond_dim)
@@ -121,15 +179,15 @@ class CounterfactualUNet(nn.Module):
                 raise ImportError(
                     "prithvi_eo_2_0 requires `terratorch` on GPU/Colab (`pip install -e '.[gfm]'`)."
                 ) from exc
-            # Adapter stem mapping 16-band Grid-30 stack to 6-band HLS Prithvi input + LoRA rank
-            self.stem = nn.Conv2d(in_chans, 6, kernel_size=1)
             self.lora_r = lora_r
             from terratorch.registry import BACKBONE_REGISTRY
 
             self.backbone = BACKBONE_REGISTRY.build("prithvi_eo_v2_300", pretrained=pretrained)
+            _inject_lora(self.backbone, r=lora_r)
             self.proj = nn.Conv2d(1024, 128, kernel_size=1)
-            self.film = FiLM(cond_dim, 128)
-            self.refine = _ConvBlock(128, 64)
+            self.skip_enc = _ConvBlock(in_chans, 64)
+            self.refine = _ConvBlock(128 + 64, 64)
+            self.film = FiLM(cond_dim, 64)
             out_ch = 64
         else:
             raise ValueError(f"Unknown encoder: {encoder}")
@@ -159,16 +217,21 @@ class CounterfactualUNet(nn.Module):
             if h.shape[-2:] != x.shape[-2:]:
                 h = F.interpolate(h, size=x.shape[-2:], mode="bilinear", align_corners=False)
         else:
-            hls = self.stem(x).unsqueeze(2)  # (B, 6, 1, H, W)
-            feats = self.backbone(hls)
+            if x.shape[1] >= 6:
+                hls = x[:, :6]
+            else:
+                pad = x.new_zeros(x.shape[0], 6 - x.shape[1], x.shape[2], x.shape[3])
+                hls = torch.cat([x, pad], dim=1)
+            feats = self.backbone(hls.unsqueeze(2))  # (B, 6, 1, H, W)
             last = feats[-1]
             if last.ndim == 3:
                 # ViT tokens -> 2D grid
                 b, n, c = last.shape
                 side = int((n - 1) ** 0.5)
                 last = last[:, 1 : 1 + side * side, :].transpose(1, 2).reshape(b, c, side, side)
-            h = F.interpolate(self.proj(last), size=x.shape[-2:], mode="bilinear", align_corners=False)
-            h = self.refine(self.film(h, cond))
+            up = F.interpolate(self.proj(last), size=x.shape[-2:], mode="bilinear", align_corners=False)
+            skip = self.skip_enc(x)
+            h = self.film(self.refine(torch.cat([up, skip], dim=1)), cond)
 
         out = self.head(h)
         mu = out[:, :1]
@@ -264,7 +327,14 @@ class LightGBMCounterfactual:
 class DCDetector(nn.Module):
     """Module B: 3-class segmentation (`0=other, 1=hard_neg, 2=dc`) + chip-level DC score."""
 
-    def __init__(self, in_chans: int = 26, encoder: str = "scratch", num_classes: int = 3, base_ch: int = 32):
+    def __init__(
+        self,
+        in_chans: int = 26,
+        encoder: str = "scratch",
+        num_classes: int = 3,
+        base_ch: int = 32,
+        pretrained: bool = True,
+    ):
         super().__init__()
         self.encoder_name = encoder
         if encoder == "scratch":
@@ -282,11 +352,7 @@ class DCDetector(nn.Module):
             self.dec1 = _ConvBlock(c2 + c1, c1)
             out_ch = c1
         elif encoder in ("timm_resnet50", "ssl4eo_resnet50"):
-            import timm
-
-            self.backbone = timm.create_model(
-                "resnet50", pretrained=False, features_only=True, in_chans=in_chans, out_indices=(0, 1, 2, 3)
-            )
+            self.backbone = _build_resnet50_backbone(encoder, in_chans, pretrained)
             f_ch = self.backbone.feature_info.channels()
             self.up3 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
             self.dec3 = _ConvBlock(f_ch[3] + f_ch[2], 256)
@@ -321,20 +387,21 @@ class DCDetector(nn.Module):
                 h = F.interpolate(h, size=x.shape[-2:], mode="bilinear", align_corners=False)
 
         logits = self.seg_head(h)
-        dc_probs = torch.softmax(logits, dim=1)[:, 2]
-        # Top-k spatial pooling (top 1% pixels) gives stable site-level DC probability
-        k = max(1, (dc_probs.shape[1] * dc_probs.shape[2]) // 100)
-        chip_score = torch.topk(dc_probs.flatten(1), k=k, dim=1).values.mean(dim=1)
-        return {"logits": logits, "chip_dc_score": chip_score}
+        dc_bin_logit = logits[:, 2] - torch.logsumexp(logits[:, :2], dim=1)
+        # Top-k spatial pooling (top 0.1% pixels) gives stable site-level DC probability
+        k = max(1, (dc_bin_logit.shape[1] * dc_bin_logit.shape[2]) // 1000)
+        chip_dc_logit = torch.topk(dc_bin_logit.flatten(1), k=k, dim=1).values.mean(dim=1)
+        chip_score = torch.sigmoid(chip_dc_logit)
+        return {"logits": logits, "chip_dc_logit": chip_dc_logit, "chip_dc_score": chip_score}
 
 
 def dice_focal_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
-    class_weights: tuple[float, ...] = (0.2, 1.0, 3.0),
+    class_weights: tuple[float, ...] = (0.05, 1.0, 15.0),
     gamma: float = 2.0,
 ) -> torch.Tensor:
-    """Combined multi-class focal CE + soft macro-Dice loss for imbalanced DC mapping."""
+    """Combined multi-class focal CE + foreground-only soft Dice loss for imbalanced DC mapping."""
     w = torch.tensor(class_weights, device=logits.device, dtype=logits.dtype)
     ce = F.cross_entropy(logits, target, weight=w, reduction="none")
     pt = torch.exp(-F.cross_entropy(logits, target, reduction="none"))
@@ -342,9 +409,15 @@ def dice_focal_loss(
 
     probs = torch.softmax(logits, dim=1)
     onehot = F.one_hot(target, num_classes=logits.shape[1]).permute(0, 3, 1, 2).float()
-    inter = (probs * onehot).sum(dim=(0, 2, 3))
-    union = (probs + onehot).sum(dim=(0, 2, 3)).clamp(min=1e-6)
-    dice_loss = 1.0 - (2.0 * inter / union).mean()
+    fg_probs = probs[:, 1:]
+    fg_onehot = onehot[:, 1:]
+    present = fg_onehot.sum(dim=(0, 2, 3)) > 0
+    if present.any():
+        inter = (fg_probs * fg_onehot).sum(dim=(0, 2, 3))[present]
+        union = (fg_probs + fg_onehot).sum(dim=(0, 2, 3))[present]
+        dice_loss = 1.0 - ((2.0 * inter + 1.0) / (union + 1.0)).mean()
+    else:
+        dice_loss = logits.new_zeros(())
     return focal + dice_loss
 
 

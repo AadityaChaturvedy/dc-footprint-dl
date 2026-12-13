@@ -5,9 +5,12 @@ output_dir: /content/drive/MyDrive/dc-footprint-dl/outputs/B_detector_prithvi
 device: auto
 seed: 42
 encoder: ssl4eo_resnet50
-batch_size: 8
-epochs: 40
-lr: 0.0002
+pretrained: true
+batch_size: 16
+epochs: 35
+early_stop_patience: 10
+num_workers: 2
+lr: 0.0003
 modalities:
   use_s2: true
   use_s1: true

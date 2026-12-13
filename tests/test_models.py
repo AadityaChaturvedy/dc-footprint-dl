@@ -7,6 +7,7 @@ from dcfp.models import (
     DCDetector,
     FiLM,
     SiameseChangeNet,
+    _inject_lora,
     dice_focal_loss,
     gaussian_nll,
 )
@@ -98,3 +99,66 @@ def test_grid30_ram_cache_matches_disk(tmp_path):
     assert torch.allclose(ds_disk[0]["x"], ds_ram[0]["x"], atol=1e-2)
     assert torch.allclose(ds_disk[0]["y"], ds_ram[0]["y"], atol=1e-5)
     assert torch.allclose(ds_disk[0]["met"], ds_ram[0]["met"], atol=1e-5)
+
+
+def test_lora_injection_freezes_base_and_is_identity_at_init():
+    import torch.nn as nn
+
+    block = nn.Sequential(nn.Linear(16, 16), nn.GELU())
+    attn = nn.Module()
+    attn.qkv = nn.Linear(16, 48)
+    attn.proj = nn.Linear(16, 16)
+    root = nn.Module()
+    root.mlp = block
+    root.attn = attn
+
+    x = torch.randn(4, 16)
+    w_qkv_before = root.attn.qkv.weight.detach().clone()
+    w_mlp_before = root.mlp[0].weight.detach().clone()
+    with torch.no_grad():
+        y_qkv_base = root.attn.qkv(x)
+        y_proj_base = root.attn.proj(x)
+
+    n_wrapped = _inject_lora(root, r=4)
+    assert n_wrapped == 2
+    assert not root.mlp[0].weight.requires_grad
+    assert not root.attn.qkv.base.weight.requires_grad
+    assert root.attn.qkv.lora_a.weight.requires_grad
+    assert root.attn.qkv.lora_b.weight.requires_grad
+
+    # Zero-init lora_b keeps forward identical at init
+    with torch.no_grad():
+        assert torch.allclose(root.attn.qkv(x), y_qkv_base, atol=1e-6)
+        assert torch.allclose(root.attn.proj(x), y_proj_base, atol=1e-6)
+
+    trainable = [p for p in root.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=1e-2)
+    loss = root.attn.proj(root.attn.qkv(x)[:, :16]).pow(2).mean()
+    loss.backward()
+    opt.step()
+
+    assert torch.equal(root.attn.qkv.base.weight, w_qkv_before)
+    assert torch.equal(root.mlp[0].weight, w_mlp_before)
+    assert root.attn.qkv.lora_b.weight.abs().sum().item() > 0.0
+
+
+def test_detector_imbalanced_loss_has_dc_gradient():
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    det = DCDetector(in_chans=12, encoder="scratch", num_classes=3, base_ch=8, pretrained=False)
+    x = torch.randn(2, 12, 64, 64)
+    target = torch.zeros((2, 64, 64), dtype=torch.long)
+    # ~0.1% DC pixels (8 of 8192 pixels) on chip 0 only
+    target[0, 10:12, 10:14] = 2
+
+    out = det(x)
+    assert out["chip_dc_logit"].shape == (2,)
+    has_dc = (target == 2).flatten(1).any(dim=1).float()
+    loss = dice_focal_loss(out["logits"], target) + 0.5 * F.binary_cross_entropy_with_logits(out["chip_dc_logit"], has_dc)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    dc_head_grad = det.seg_head.weight.grad[2]
+    assert dc_head_grad is not None
+    assert dc_head_grad.abs().sum().item() > 0.0

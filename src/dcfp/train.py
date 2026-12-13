@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
@@ -13,9 +14,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 import yaml
 import zarr
-from torch.utils.data import DataLoader
+from sklearn.metrics import average_precision_score, roc_auc_score
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from dcfp.data import (
     CounterfactualDataset,
@@ -161,6 +164,7 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             done_map = {}
 
     fold_results = []
+    logged_params = False
     for fold_name, tr_idx, va_idx in folds:
         ckpt_path = out_dir / f"model_{fold_name}.pt"
         if resume and fold_name in done_map and ckpt_path.exists():
@@ -183,8 +187,14 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             pretrained=bool(cfg.get("pretrained", False)),
             lora_r=int(cfg.get("lora_r", 8)),
         ).to(device)
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if not logged_params:
+            n_train_p = sum(p.numel() for p in trainable) / 1e6
+            n_total_p = sum(p.numel() for p in model.parameters()) / 1e6
+            logger.info("[%s] Trainable params: %.2fM / %.2fM total", cfg.get("encoder", "scratch"), n_train_p, n_total_p)
+            logged_params = True
         lr = float(cfg.get("lr", 3e-4))
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=1e-4)
         epochs = int(cfg.get("epochs", 5))
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.01)
         beta = float(cfg.get("beta_nll", 0.5))
@@ -211,12 +221,12 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
                 if scaler is not None:
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    torch.nn.utils.clip_grad_norm_(trainable, 2.0)
                     scaler.step(opt)
                     scaler.update()
                 else:
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    torch.nn.utils.clip_grad_norm_(trainable, 2.0)
                     opt.step()
                 px = float(m.sum().item())
                 tr_loss_sum += float(loss.item()) * px
@@ -248,6 +258,10 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             json.dumps({"module": "A_counterfactual", "device": str(device), "folds": fold_results}, indent=2),
             encoding="utf-8",
         )
+        del model, opt, scheduler, tr_loader, va_loader
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     return {"module": "A_counterfactual", "device": str(device), "folds": fold_results}
 
@@ -342,21 +356,42 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     zarr_path = Path(cfg["zarr_path"])
     root = zarr.open_group(str(zarr_path), mode="r")
     chip_ids = np.asarray(root["chip_id"][:])
+    pops = np.asarray(root["population"][:])
     valid_idx = np.where(chip_ids != "")[0]
     rng = np.random.default_rng(int(cfg.get("seed", 42)))
-    perm = rng.permutation(valid_idx)
-    n_val = max(1, int(0.2 * len(perm)))
-    tr_idx, va_idx = perm[n_val:], perm[:n_val]
+
+    tr_parts, va_parts = [], []
+    for pop_val in np.unique(pops[valid_idx]):
+        sub = valid_idx[pops[valid_idx] == pop_val]
+        perm = rng.permutation(sub)
+        if len(perm) < 2:
+            tr_parts.append(perm)
+        else:
+            n_v = max(1, int(0.2 * len(perm)))
+            va_parts.append(perm[:n_v])
+            tr_parts.append(perm[n_v:])
+    tr_idx = np.concatenate(tr_parts)
+    va_idx = np.concatenate(va_parts) if va_parts else tr_idx[-1:]
 
     mods = cfg.get("modalities", {})
     tr_ds = DetectionDataset(zarr_path, tr_idx, augment=True, **mods)
     va_ds = DetectionDataset(zarr_path, va_idx, augment=False, **mods)
     in_chans = int(tr_ds[0]["x"].shape[0])
     dl_kw = _loader_kwargs(device, cfg)
-    tr_loader = DataLoader(tr_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=True, **dl_kw)
-    va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=False, **dl_kw)
 
-    model = DCDetector(in_chans=in_chans, encoder=str(cfg.get("encoder", "scratch"))).to(device)
+    tr_pops = pops[tr_idx]
+    pop_counts = {p: int((tr_pops == p).sum()) for p in np.unique(tr_pops)}
+    sample_weights = np.array([1.0 / max(1, pop_counts[p]) for p in tr_pops], dtype=np.float64)
+    sampler = WeightedRandomSampler(sample_weights, num_samples=len(tr_idx), replacement=True)
+    bs = int(cfg.get("batch_size", 4))
+    tr_loader = DataLoader(tr_ds, batch_size=bs, sampler=sampler, **dl_kw)
+    va_loader = DataLoader(va_ds, batch_size=bs, shuffle=False, **dl_kw)
+
+    model = DCDetector(
+        in_chans=in_chans,
+        encoder=str(cfg.get("encoder", "scratch")),
+        pretrained=bool(cfg.get("pretrained", True)),
+    ).to(device)
     lr = float(cfg.get("lr", 3e-4))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     use_amp, amp_dtype, scaler = _amp_settings(device)
@@ -365,7 +400,7 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     epochs = int(cfg.get("epochs", 5))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.01)
     patience = int(cfg.get("early_stop_patience", 0))
-    best_iou = -1.0
+    best_score = -1.0
     no_improve = 0
     history = []
     for ep in range(1, epochs + 1):
@@ -374,45 +409,92 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
         for b in tr_loader:
             x = b["x"].to(device, non_blocking=non_block)
             y = b["y"].to(device, non_blocking=non_block)
+            has_dc = (y == 2).flatten(1).any(dim=1).float()
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 out = model(x)
-            loss = dice_focal_loss(out["logits"].float(), y)
+            loss = dice_focal_loss(out["logits"].float(), y) + 0.5 * F.binary_cross_entropy_with_logits(
+                out["chip_dc_logit"].float(), has_dc
+            )
             if scaler is not None:
                 scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                 scaler.step(opt)
                 scaler.update()
             else:
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                 opt.step()
             tr_loss += float(loss.item())
         scheduler.step()
         model.eval()
         va_loss, dc_inter, dc_union = 0.0, 0.0, 0.0
+        chip_scores, chip_targets = [], []
         with torch.no_grad():
             for b in va_loader:
                 x = b["x"].to(device, non_blocking=non_block)
                 y = b["y"].to(device, non_blocking=non_block)
+                has_dc = (y == 2).flatten(1).any(dim=1).float()
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     out = model(x)
-                va_loss += float(dice_focal_loss(out["logits"].float(), y).item())
+                va_loss += float(
+                    (
+                        dice_focal_loss(out["logits"].float(), y)
+                        + 0.5 * F.binary_cross_entropy_with_logits(out["chip_dc_logit"].float(), has_dc)
+                    ).item()
+                )
                 pred = out["logits"].argmax(dim=1)
                 dc_inter += float(((pred == 2) & (y == 2)).sum().item())
                 dc_union += float(((pred == 2) | (y == 2)).sum().item())
+                chip_scores.append(out["chip_dc_score"].detach().float().cpu().numpy())
+                chip_targets.append(has_dc.cpu().numpy())
         iou_dc = dc_inter / max(1.0, dc_union)
+        y_chip = np.concatenate(chip_targets) if chip_targets else np.array([])
+        s_chip = np.concatenate(chip_scores) if chip_scores else np.array([])
+        if len(np.unique(y_chip)) >= 2:
+            chip_auroc = float(roc_auc_score(y_chip, s_chip))
+            chip_ap = float(average_precision_score(y_chip, s_chip))
+        else:
+            chip_auroc = float("nan")
+            chip_ap = float("nan")
         tr_avg = tr_loss / max(1, len(tr_loader))
         va_avg = va_loss / max(1, len(va_loader))
-        logger.info("[detector ep %d/%d] train_loss=%.4f val_loss=%.4f val_dc_iou=%.4f", ep, epochs, tr_avg, va_avg, iou_dc)
-        history.append({"epoch": ep, "train_loss": tr_avg, "val_loss": va_avg, "val_dc_iou": iou_dc})
-        if iou_dc > best_iou + 1e-4:
-            best_iou = iou_dc
+        logger.info(
+            "[detector ep %d/%d] train_loss=%.4f val_loss=%.4f val_dc_iou=%.4f val_chip_auroc=%.3f val_chip_ap=%.3f",
+            ep,
+            epochs,
+            tr_avg,
+            va_avg,
+            iou_dc,
+            chip_auroc,
+            chip_ap,
+        )
+        history.append(
+            {
+                "epoch": ep,
+                "train_loss": tr_avg,
+                "val_loss": va_avg,
+                "val_dc_iou": iou_dc,
+                "val_chip_auroc": chip_auroc,
+                "val_chip_ap": chip_ap,
+            }
+        )
+        score = iou_dc + 0.25 * (chip_ap if np.isfinite(chip_ap) else 0.0)
+        if score > best_score + 1e-4:
+            best_score = score
             no_improve = 0
             torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "detector.pt")
         else:
             no_improve += 1
         if patience > 0 and ep >= min(epochs, 10) and no_improve >= patience:
-            logger.info("[detector] Early stopping at ep %d (best val_dc_iou=%.4f)", ep, best_iou)
+            logger.info("[detector] Early stopping at ep %d (best score=%.4f)", ep, best_score)
             break
+
+    del model, opt, scheduler, tr_loader, va_loader
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return {"module": "B_detector", "in_chans": in_chans, "history": history}
 
 
