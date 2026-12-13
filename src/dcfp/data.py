@@ -257,6 +257,7 @@ class CounterfactualDataset(Dataset):
             u_new, v_new = rotate_wind_uv(met[4], met[5], k90, hflip, vflip)
             met[4], met[5] = u_new, v_new
 
+        raw_t2m = float(met[0]) if np.isfinite(met[0]) else 30.0
         surf_norm = (surf - self.norm.surf_mean[:, None, None]) / self.norm.surf_std[:, None, None]
         surf_norm = np.nan_to_num(surf_norm, nan=0.0, posinf=0.0, neginf=0.0)
         met_norm = np.nan_to_num((met - self.norm.met_mean) / self.norm.met_std, nan=0.0)
@@ -265,6 +266,7 @@ class CounterfactualDataset(Dataset):
         return {
             "x": torch.from_numpy(surf_norm),
             "met": torch.from_numpy(met_norm),
+            "t2m_c": torch.tensor(raw_t2m, dtype=torch.float32),
             "y": torch.from_numpy(lst_clean[None, ...]),
             "mask": torch.from_numpy(mask[None, ...].astype(np.float32)),
             "parcel_mask": torch.from_numpy(parcel_mask.astype(np.int64)),

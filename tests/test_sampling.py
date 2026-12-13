@@ -9,6 +9,7 @@ from dcfp.sampling import (
     lomo_splits,
     make_dc_exclusion_mask,
     sample_background_chips,
+    spatial_block_splits,
 )
 
 
@@ -43,3 +44,19 @@ def test_exclusion_mask_and_lomo_disjoint():
     for fold_name, tr_idx, va_idx in lomo_splits(df):
         assert set(df.iloc[tr_idx]["metro"]).isdisjoint(set(df.iloc[va_idx]["metro"]))
         assert set(df.iloc[va_idx]["metro"]) == {fold_name}
+
+
+def test_spatial_block_splits_disjoint_blocks():
+    # 12 grid blocks spaced ~15 km apart across 2 metros -> 3 folds should be non-empty and block-disjoint
+    rows = []
+    for m, lat0, lon0 in [("Mumbai_MMR", 19.0, 72.8), ("Chennai", 13.0, 80.1)]:
+        for i in range(6):
+            for rep in range(2):
+                rows.append({"metro": m, "lat": lat0 + i * 0.15, "lon": lon0 + rep * 0.001})
+    df = pd.DataFrame(rows)
+    seen_val = []
+    for fold_name, tr_idx, va_idx in spatial_block_splits(df, n_splits=3, block_km=8.0, seed=42):
+        assert fold_name.startswith("fold_")
+        assert len(set(tr_idx) & set(va_idx)) == 0
+        seen_val.extend(va_idx.tolist())
+    assert sorted(seen_val) == list(range(len(df)))

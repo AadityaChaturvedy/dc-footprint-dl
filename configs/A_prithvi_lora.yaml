@@ -7,6 +7,7 @@ device: auto
 seed: 42
 encoder: prithvi_eo_2_0
 pretrained: true
+anchor_t2m: true
 lora_r: 8
 in_chans: 16
 met_dim: 8

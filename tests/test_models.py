@@ -162,3 +162,15 @@ def test_detector_imbalanced_loss_has_dc_gradient():
     dc_head_grad = det.seg_head.weight.grad[2]
     assert dc_head_grad is not None
     assert dc_head_grad.abs().sum().item() > 0.0
+
+
+def test_counterfactual_unet_t2m_anchor_shifts_prediction():
+    torch.manual_seed(0)
+    m = CounterfactualUNet(in_chans=16, met_dim=8, encoder="scratch", base_ch=8, anchor_t2m=True)
+    m.eval()
+    x = torch.randn(2, 16, 32, 32)
+    met = torch.zeros(2, 8)
+    with torch.no_grad():
+        mu_lo, _ = m(x, met, t2m_c=torch.tensor([20.0, 20.0]))
+        mu_hi, _ = m(x, met, t2m_c=torch.tensor([35.0, 35.0]))
+    assert torch.allclose(mu_hi - mu_lo, torch.full_like(mu_lo, 15.0), atol=1e-4)

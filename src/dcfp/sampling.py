@@ -135,3 +135,44 @@ def lomo_splits(
         if len(train_idx) == 0:
             continue
         yield str(metro), train_idx, val_idx
+
+
+def spatial_block_splits(
+    meta_df: pd.DataFrame,
+    n_splits: int = 5,
+    block_km: float = 8.0,
+    metro_col: str = "metro",
+    lat_col: str = "lat",
+    lon_col: str = "lon",
+    seed: int = 42,
+) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
+    """Yield `(fold_k, train_indices, val_indices)` with disjoint spatial grid blocks per metro."""
+    df = meta_df.reset_index(drop=True)
+    rng = np.random.default_rng(seed)
+    n = len(df)
+    fold_ids = np.full(n, -1, dtype=int)
+    deg_lat = block_km / 111.32
+
+    for _, grp in df.groupby(metro_col, sort=True):
+        blocks: dict[tuple[int, int], list[int]] = {}
+        for pos, row in grp.iterrows():
+            lat = float(row[lat_col])
+            lon = float(row[lon_col])
+            deg_lon = block_km / (111.32 * max(0.2, math.cos(math.radians(lat))))
+            key = (int(math.floor(lat / deg_lat)), int(math.floor(lon / deg_lon)))
+            blocks.setdefault(key, []).append(int(pos))
+        keys = list(blocks.keys())
+        perm = rng.permutation(len(keys))
+        for rank, k_idx in enumerate(perm):
+            fold = rank % n_splits
+            for pos in blocks[keys[int(k_idx)]]:
+                fold_ids[pos] = fold
+
+    idx = np.arange(n)
+    for k in range(n_splits):
+        val_mask = fold_ids == k
+        train_idx = idx[~val_mask]
+        val_idx = idx[val_mask]
+        if len(train_idx) == 0 or len(val_idx) == 0:
+            continue
+        yield f"fold_{k}", train_idx, val_idx

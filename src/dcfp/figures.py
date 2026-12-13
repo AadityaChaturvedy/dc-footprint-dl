@@ -27,8 +27,9 @@ def plot_placebo_and_decomposition(
         ("Warehouse\nPlacebo", wh_op),
         ("Matched Ctrl\nPlacebo", ctrl_op),
     ]
+    groups = [(lbl, np.asarray(vals, dtype=float)) for lbl, vals in groups if len(vals) > 0]
     labels = [g[0] for g in groups]
-    data = [np.asarray(g[1], dtype=float) for g in groups]
+    data = [g[1] for g in groups]
     ax.boxplot(data, tick_labels=labels, showfliers=False)
     ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8)
     ax.set_ylabel("LST Anomaly (°C)")

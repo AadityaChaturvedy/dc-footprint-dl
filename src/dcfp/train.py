@@ -35,7 +35,7 @@ from dcfp.models import (
     dice_focal_loss,
     gaussian_nll,
 )
-from dcfp.sampling import lomo_splits
+from dcfp.sampling import lomo_splits, spatial_block_splits
 
 logger = logging.getLogger(__name__)
 
@@ -95,10 +95,11 @@ def _eval_counterfactual(
         for batch in loader:
             x = batch["x"].to(device, non_blocking=non_block)
             met = batch["met"].to(device, non_blocking=non_block)
+            t2m_c = batch["t2m_c"].to(device, non_blocking=non_block)
             y = batch["y"].to(device, non_blocking=non_block)
             m = batch["mask"].to(device, non_blocking=non_block)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                mu, logvar = model(x, met)
+                mu, logvar = model(x, met, t2m_c=t2m_c)
             mu_f, logvar_f = mu.float(), logvar.float()
             nll_sum += float(gaussian_nll(mu_f, logvar_f, y, m, beta=beta).item()) * float(m.sum().item())
             diff = y - mu_f
@@ -131,13 +132,34 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
     metros = np.asarray(root["metro"][:])
     chip_ids = np.asarray(root["chip_id"][:])
 
+    latlon = np.asarray(root["latlon"][:]) if "latlon" in root else np.zeros((len(chip_ids), 2), dtype=np.float32)
+
     # Strictly exclude DCs from training & validation loss; keep only non-DC chips
     non_dc_idx = np.where((pops != "dc") & (chip_ids != ""))[0]
-    meta_df = pd.DataFrame({"idx": non_dc_idx, "metro": metros[non_dc_idx], "population": pops[non_dc_idx]})
+    meta_df = pd.DataFrame(
+        {
+            "idx": non_dc_idx,
+            "metro": metros[non_dc_idx],
+            "population": pops[non_dc_idx],
+            "lat": latlon[non_dc_idx, 0],
+            "lon": latlon[non_dc_idx, 1],
+        }
+    )
 
     folds: list[tuple[str, np.ndarray, np.ndarray]]
-    if cfg.get("cv_mode", "single") == "lomo":
+    cv_mode = str(cfg.get("cv_mode", "single"))
+    if cv_mode == "lomo":
         folds = [(m, non_dc_idx[tr], non_dc_idx[va]) for m, tr, va in lomo_splits(meta_df, min_val_rows=1)]
+    elif cv_mode == "spatial_block":
+        folds = [
+            (f, non_dc_idx[tr], non_dc_idx[va])
+            for f, tr, va in spatial_block_splits(
+                meta_df,
+                n_splits=int(cfg.get("n_folds", 5)),
+                block_km=float(cfg.get("block_km", 8.0)),
+                seed=int(cfg.get("seed", 42)),
+            )
+        ]
     else:
         rng = np.random.default_rng(int(cfg.get("seed", 42)))
         perm = rng.permutation(non_dc_idx)
@@ -186,6 +208,7 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             base_ch=int(cfg.get("base_ch", 32)),
             pretrained=bool(cfg.get("pretrained", False)),
             lora_r=int(cfg.get("lora_r", 8)),
+            anchor_t2m=bool(cfg.get("anchor_t2m", False)),
         ).to(device)
         trainable = [p for p in model.parameters() if p.requires_grad]
         if not logged_params:
@@ -212,11 +235,12 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             for batch in tr_loader:
                 x = batch["x"].to(device, non_blocking=non_block)
                 met = batch["met"].to(device, non_blocking=non_block)
+                t2m_c = batch["t2m_c"].to(device, non_blocking=non_block)
                 y = batch["y"].to(device, non_blocking=non_block)
                 m = batch["mask"].to(device, non_blocking=non_block)
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    mu, logvar = model(x, met)
+                    mu, logvar = model(x, met, t2m_c=t2m_c)
                 loss = gaussian_nll(mu.float(), logvar.float(), y, m, beta=beta)
                 if scaler is not None:
                     scaler.scale(loss).backward()

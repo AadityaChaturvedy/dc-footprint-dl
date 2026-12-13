@@ -140,9 +140,11 @@ class CounterfactualUNet(nn.Module):
         base_ch: int = 32,
         pretrained: bool = False,
         lora_r: int = 8,
+        anchor_t2m: bool = False,
     ):
         super().__init__()
         self.encoder_name = encoder
+        self.anchor_t2m = anchor_t2m
         self.cond_mlp = nn.Sequential(
             nn.Linear(met_dim, 64),
             nn.GELU(),
@@ -193,12 +195,17 @@ class CounterfactualUNet(nn.Module):
             raise ValueError(f"Unknown encoder: {encoder}")
 
         self.head = nn.Conv2d(out_ch, 2, kernel_size=1)
-        # Initialize mean LST bias near tropical/subtropical daytime Indian mean (~30 °C)
+        # Initialize mean LST (or delta above ERA5 T2m) bias near tropical Indian daytime mean
         with torch.no_grad():
-            self.head.bias[0] = 30.0
+            self.head.bias[0] = 5.0 if anchor_t2m else 30.0
             self.head.bias[1] = 0.0
 
-    def forward(self, x: torch.Tensor, met: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        met: torch.Tensor,
+        t2m_c: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cond = self.cond_mlp(met)
         if self.encoder_name == "scratch":
             e1 = self.enc1(x)
@@ -235,6 +242,8 @@ class CounterfactualUNet(nn.Module):
 
         out = self.head(h)
         mu = out[:, :1]
+        if self.anchor_t2m and t2m_c is not None:
+            mu = mu + t2m_c.to(dtype=out.dtype)[:, None, None, None]
         logvar = out[:, 1:2].clamp(-6.0, 4.0)
         return mu, logvar
 
