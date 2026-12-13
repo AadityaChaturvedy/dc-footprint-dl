@@ -53,7 +53,30 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _eval_counterfactual(model: torch.nn.Module, loader: DataLoader, device: torch.device, beta: float) -> dict[str, float]:
+def _loader_kwargs(device: torch.device, cfg: dict[str, Any]) -> dict[str, Any]:
+    nw = int(cfg.get("num_workers", 4 if device.type == "cuda" else 0))
+    kw: dict[str, Any] = {"num_workers": nw, "pin_memory": device.type == "cuda"}
+    if nw > 0:
+        kw["persistent_workers"] = True
+    return kw
+
+
+def _amp_settings(device: torch.device) -> tuple[bool, torch.dtype, torch.amp.GradScaler | None]:
+    if device.type != "cuda":
+        return False, torch.float32, None
+    if torch.cuda.is_bf16_supported():
+        return True, torch.bfloat16, None
+    return True, torch.float16, torch.amp.GradScaler("cuda")
+
+
+def _eval_counterfactual(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    beta: float,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+) -> dict[str, float]:
     model.eval()
     sq_err = 0.0
     abs_err = 0.0
@@ -61,18 +84,21 @@ def _eval_counterfactual(model: torch.nn.Module, loader: DataLoader, device: tor
     nll_sum = 0.0
     in_90 = 0.0
     ys = []
+    non_block = device.type == "cuda"
     with torch.no_grad():
         for batch in loader:
-            x = batch["x"].to(device)
-            met = batch["met"].to(device)
-            y = batch["y"].to(device)
-            m = batch["mask"].to(device)
-            mu, logvar = model(x, met)
-            nll_sum += float(gaussian_nll(mu, logvar, y, m, beta=beta).item()) * float(m.sum().item())
-            diff = y - mu
+            x = batch["x"].to(device, non_blocking=non_block)
+            met = batch["met"].to(device, non_blocking=non_block)
+            y = batch["y"].to(device, non_blocking=non_block)
+            m = batch["mask"].to(device, non_blocking=non_block)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                mu, logvar = model(x, met)
+            mu_f, logvar_f = mu.float(), logvar.float()
+            nll_sum += float(gaussian_nll(mu_f, logvar_f, y, m, beta=beta).item()) * float(m.sum().item())
+            diff = y - mu_f
             sq_err += float(((diff**2) * m).sum().item())
             abs_err += float((diff.abs() * m).sum().item())
-            std = (0.5 * logvar).exp()
+            std = (0.5 * logvar_f).exp()
             in_90 += float((((diff.abs() <= 1.64485 * std).float()) * m).sum().item())
             n_px += float(m.sum().item())
             sel = m > 0.5
@@ -112,14 +138,18 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
         n_val = max(1, int(0.2 * len(perm)))
         folds = [("single_split", perm[n_val:], perm[:n_val])]
 
+    dl_kw = _loader_kwargs(device, cfg)
+    use_amp, amp_dtype, scaler = _amp_settings(device)
+    non_block = device.type == "cuda"
+
     fold_results = []
     for fold_name, tr_idx, va_idx in folds:
         norm = compute_grid30_norm_stats(zarr_path, tr_idx)
         tr_ds = CounterfactualDataset(zarr_path, tr_idx, norm, augment=True, apply_dc_exclusion=True, seed=int(cfg.get("seed", 42)))
         va_ds = CounterfactualDataset(zarr_path, va_idx, norm, augment=False, apply_dc_exclusion=True)
         bs = int(cfg.get("batch_size", 8))
-        tr_loader = DataLoader(tr_ds, batch_size=bs, shuffle=True)
-        va_loader = DataLoader(va_ds, batch_size=bs, shuffle=False)
+        tr_loader = DataLoader(tr_ds, batch_size=bs, shuffle=True, **dl_kw)
+        va_loader = DataLoader(va_ds, batch_size=bs, shuffle=False, **dl_kw)
 
         model = CounterfactualUNet(
             in_chans=int(cfg.get("in_chans", 16)),
@@ -142,21 +172,29 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             model.train()
             tr_loss_sum, tr_px = 0.0, 0.0
             for batch in tr_loader:
-                x = batch["x"].to(device)
-                met = batch["met"].to(device)
-                y = batch["y"].to(device)
-                m = batch["mask"].to(device)
-                opt.zero_grad()
-                mu, logvar = model(x, met)
-                loss = gaussian_nll(mu, logvar, y, m, beta=beta)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-                opt.step()
+                x = batch["x"].to(device, non_blocking=non_block)
+                met = batch["met"].to(device, non_blocking=non_block)
+                y = batch["y"].to(device, non_blocking=non_block)
+                m = batch["mask"].to(device, non_blocking=non_block)
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    mu, logvar = model(x, met)
+                loss = gaussian_nll(mu.float(), logvar.float(), y, m, beta=beta)
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
                 px = float(m.sum().item())
                 tr_loss_sum += float(loss.item()) * px
                 tr_px += px
 
-            val_m = _eval_counterfactual(model, va_loader, device, beta=beta)
+            val_m = _eval_counterfactual(model, va_loader, device, beta=beta, use_amp=use_amp, amp_dtype=amp_dtype)
             tr_loss = tr_loss_sum / max(1.0, tr_px)
             history.append({"epoch": ep, "train_nll": round(tr_loss, 4), **{f"val_{k}": round(v, 4) for k, v in val_m.items()}})
             logger.info("[%s ep %d/%d] train_nll=%.4f val_rmse=%.3f val_r2=%.3f cov90=%.3f", fold_name, ep, epochs, tr_loss, val_m["rmse"], val_m["r2"], val_m["cov90"])
@@ -181,34 +219,82 @@ def _train_module_a_lgbm(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     chip_ids = np.asarray(root["chip_id"][:])
     non_dc_idx = np.where((pops != "dc") & (chip_ids != ""))[0]
 
-    rng = np.random.default_rng(int(cfg.get("seed", 42)))
+    seed = int(cfg.get("seed", 42))
+    rng = np.random.default_rng(seed)
     perm = rng.permutation(non_dc_idx)
     n_val = max(1, int(0.2 * len(perm)))
     tr_idx, va_idx = perm[n_val:], perm[:n_val]
 
-    surf_tr = np.asarray(root["surf"][tr_idx], dtype=np.float32)
-    met_tr = np.asarray(root["met"][tr_idx], dtype=np.float32)
-    lst_tr = np.asarray(root["lst_c"][tr_idx], dtype=np.float32)
-    mask_tr = np.asarray(root["valid_mask"][tr_idx] & root["dc_exclusion_mask"][tr_idx], dtype=bool)
+    surf_arr = root["surf"]
+    met_arr = root["met"]
+    lst_arr = root["lst_c"]
+    valid_arr = root["valid_mask"]
+    excl_arr = root["dc_exclusion_mask"]
+
+    max_pixels = int(cfg.get("max_pixels", 200_000))
+    # Cap training scan to <=400 random chips (~6.5M px) in 32-chip batches to keep RAM < 400 MB
+    tr_scan = tr_idx[: min(len(tr_idx), 400)]
+    x_chunks, y_chunks = [], []
+    collected = 0
+    for start in range(0, len(tr_scan), 32):
+        b_idx = tr_scan[start : start + 32]
+        surf_b = np.asarray(surf_arr.get_orthogonal_selection((b_idx, slice(None), slice(None), slice(None))), dtype=np.float32)
+        met_b = np.asarray(met_arr.get_orthogonal_selection((b_idx, slice(None))), dtype=np.float32)
+        lst_b = np.asarray(lst_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=np.float32)
+        mask_b = np.asarray(valid_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool) & np.asarray(
+            excl_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool
+        )
+        xb, yb = LightGBMCounterfactual._flatten_chips(surf_b, met_b, lst_b, mask_b)
+        if len(yb) > 0:
+            x_chunks.append(xb)
+            y_chunks.append(yb)
+            collected += len(yb)
+        if collected >= max_pixels * 3:
+            break
+
+    x_tr = np.concatenate(x_chunks, axis=0)
+    y_tr = np.concatenate(y_chunks, axis=0)
+    if len(y_tr) > max_pixels:
+        sel = rng.choice(len(y_tr), size=max_pixels, replace=False)
+        x_tr, y_tr = x_tr[sel], y_tr[sel]
 
     model = LightGBMCounterfactual(
-        n_estimators=int(cfg.get("n_estimators", 200)),
-        max_pixels=int(cfg.get("max_pixels", 150_000)),
-        seed=int(cfg.get("seed", 42)),
-    ).fit(surf_tr, met_tr, lst_tr, mask_tr)
+        n_estimators=int(cfg.get("n_estimators", 300)),
+        max_pixels=max_pixels,
+        seed=seed,
+    )
+    model.model.fit(x_tr, y_tr)
+    del x_tr, y_tr, x_chunks, y_chunks
 
-    surf_va = np.asarray(root["surf"][va_idx], dtype=np.float32)
-    met_va = np.asarray(root["met"][va_idx], dtype=np.float32)
-    lst_va = np.asarray(root["lst_c"][va_idx], dtype=np.float32)
-    mask_va = np.asarray(root["valid_mask"][va_idx] & root["dc_exclusion_mask"][va_idx], dtype=bool) & np.isfinite(lst_va)
+    # Evaluate validation chips in 32-chip chunks
+    sq_err = abs_err = y_sum = y_sq_sum = 0.0
+    n_px = 0
+    for start in range(0, len(va_idx), 32):
+        b_idx = va_idx[start : start + 32]
+        surf_b = np.asarray(surf_arr.get_orthogonal_selection((b_idx, slice(None), slice(None), slice(None))), dtype=np.float32)
+        met_b = np.asarray(met_arr.get_orthogonal_selection((b_idx, slice(None))), dtype=np.float32)
+        lst_b = np.asarray(lst_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=np.float32)
+        mask_b = (
+            np.asarray(valid_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool)
+            & np.asarray(excl_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool)
+            & np.isfinite(lst_b)
+        )
+        if not mask_b.any():
+            continue
+        pred_b = model.predict(surf_b, met_b)
+        y_m = lst_b[mask_b].astype(np.float64)
+        diff = y_m - pred_b[mask_b].astype(np.float64)
+        sq_err += float(np.dot(diff, diff))
+        abs_err += float(np.abs(diff).sum())
+        y_sum += float(y_m.sum())
+        y_sq_sum += float(np.dot(y_m, y_m))
+        n_px += int(len(y_m))
 
-    pred_va = model.predict(surf_va, met_va)
-    diff = lst_va[mask_va] - pred_va[mask_va]
-    rmse = float(np.sqrt(np.mean(diff**2)))
-    mae = float(np.mean(np.abs(diff)))
-    ss_tot = float(np.sum((lst_va[mask_va] - np.mean(lst_va[mask_va])) ** 2))
-    r2 = 1.0 - float(np.sum(diff**2)) / ss_tot if ss_tot > 1e-8 else 0.0
-    logger.info("[LightGBM] val_rmse=%.3f val_mae=%.3f val_r2=%.3f", rmse, mae, r2)
+    rmse = float(np.sqrt(sq_err / max(1, n_px)))
+    mae = float(abs_err / max(1, n_px))
+    ss_tot = max(0.0, y_sq_sum - (y_sum * y_sum) / max(1, n_px))
+    r2 = 1.0 - sq_err / ss_tot if ss_tot > 1e-8 else 0.0
+    logger.info("[LightGBM] val_rmse=%.3f val_mae=%.3f val_r2=%.3f (n_px=%d)", rmse, mae, r2, n_px)
     return {"module": "A_lgbm", "n_train": int(len(tr_idx)), "n_val": int(len(va_idx)), "val_rmse": rmse, "val_mae": mae, "val_r2": r2}
 
 
@@ -226,37 +312,56 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     tr_ds = DetectionDataset(zarr_path, tr_idx, augment=True, **mods)
     va_ds = DetectionDataset(zarr_path, va_idx, augment=False, **mods)
     in_chans = int(tr_ds[0]["x"].shape[0])
-    tr_loader = DataLoader(tr_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=True)
-    va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=False)
+    dl_kw = _loader_kwargs(device, cfg)
+    tr_loader = DataLoader(tr_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=True, **dl_kw)
+    va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=False, **dl_kw)
 
     model = DCDetector(in_chans=in_chans, encoder=str(cfg.get("encoder", "scratch"))).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 3e-4)), weight_decay=1e-4)
+    use_amp, amp_dtype, scaler = _amp_settings(device)
+    non_block = device.type == "cuda"
 
     epochs = int(cfg.get("epochs", 5))
+    best_iou = -1.0
     history = []
     for ep in range(1, epochs + 1):
         model.train()
         tr_loss = 0.0
         for b in tr_loader:
-            opt.zero_grad()
-            out = model(b["x"].to(device))
-            loss = dice_focal_loss(out["logits"], b["y"].to(device))
-            loss.backward()
-            opt.step()
+            x = b["x"].to(device, non_blocking=non_block)
+            y = b["y"].to(device, non_blocking=non_block)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                out = model(x)
+            loss = dice_focal_loss(out["logits"].float(), y)
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                opt.step()
             tr_loss += float(loss.item())
         model.eval()
         va_loss, dc_inter, dc_union = 0.0, 0.0, 0.0
         with torch.no_grad():
             for b in va_loader:
-                y = b["y"].to(device)
-                out = model(b["x"].to(device))
-                va_loss += float(dice_focal_loss(out["logits"], y).item())
+                x = b["x"].to(device, non_blocking=non_block)
+                y = b["y"].to(device, non_blocking=non_block)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    out = model(x)
+                va_loss += float(dice_focal_loss(out["logits"].float(), y).item())
                 pred = out["logits"].argmax(dim=1)
                 dc_inter += float(((pred == 2) & (y == 2)).sum().item())
                 dc_union += float(((pred == 2) | (y == 2)).sum().item())
         iou_dc = dc_inter / max(1.0, dc_union)
-        history.append({"epoch": ep, "train_loss": tr_loss / max(1, len(tr_loader)), "val_loss": va_loss / max(1, len(va_loader)), "val_dc_iou": iou_dc})
-    torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "detector.pt")
+        tr_avg = tr_loss / max(1, len(tr_loader))
+        va_avg = va_loss / max(1, len(va_loader))
+        logger.info("[detector ep %d/%d] train_loss=%.4f val_loss=%.4f val_dc_iou=%.4f", ep, epochs, tr_avg, va_avg, iou_dc)
+        history.append({"epoch": ep, "train_loss": tr_avg, "val_loss": va_avg, "val_dc_iou": iou_dc})
+        if iou_dc >= best_iou:
+            best_iou = iou_dc
+            torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "detector.pt")
     return {"module": "B_detector", "in_chans": in_chans, "history": history}
 
 
@@ -266,7 +371,7 @@ def _train_module_c(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     n = len(root["x_t0"])
     idx = np.arange(n)
     ds = TemporalChangeDataset(zarr_path, idx)
-    loader = DataLoader(ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=True)
+    loader = DataLoader(ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=True, **_loader_kwargs(device, cfg))
     model = SiameseChangeNet(in_chans=int(ds[0]["x0"].shape[0])).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 3e-4)))
     bce = torch.nn.BCEWithLogitsLoss()
@@ -276,7 +381,7 @@ def _train_module_c(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
         model.train()
         ep_loss = 0.0
         for b in loader:
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             out = model(b["x0"].to(device), b["x1"].to(device))
             loss = bce(out["change_logits"], b["change_mask"].to(device)) + 0.1 * torch.nn.functional.smooth_l1_loss(out["height_delta"], b["height_delta"].to(device))
             loss.backward()
