@@ -62,25 +62,81 @@ class NormStats:
         )
 
 
+@dataclass
+class Grid30Cache:
+    """In-memory cache of `grid30.zarr` (`surf` stored in float16 ~2.3 GB for 4,478 chips)."""
+
+    surf: np.ndarray
+    lst_c: np.ndarray
+    valid_mask: np.ndarray
+    dc_exclusion_mask: np.ndarray
+    parcel_mask: np.ndarray
+    met: np.ndarray
+    chip_ids: list[str]
+    populations: list[str]
+    metros: list[str]
+
+
+def load_grid30_cache(zarr_path: str | Path, batch_size: int = 128) -> Grid30Cache:
+    """Load `grid30.zarr` once in chunked slices into a compact RAM cache."""
+    root = zarr.open_group(str(zarr_path), mode="r")
+    n = int(root["surf"].shape[0])
+    _, c, h, w = root["surf"].shape
+    m_dim = int(root["met"].shape[1])
+
+    surf = np.empty((n, c, h, w), dtype=np.float16)
+    lst_c = np.empty((n, h, w), dtype=np.float32)
+    valid_mask = np.empty((n, h, w), dtype=bool)
+    dc_excl = np.empty((n, h, w), dtype=bool)
+    parcel_mask = np.empty((n, h, w), dtype=np.uint8)
+    met = np.empty((n, m_dim), dtype=np.float32)
+
+    for s in range(0, n, batch_size):
+        e = min(n, s + batch_size)
+        surf_f = np.asarray(root["surf"][s:e], dtype=np.float32)
+        surf[s:e] = np.clip(surf_f, -65000.0, 65000.0).astype(np.float16)
+        lst_c[s:e] = np.asarray(root["lst_c"][s:e], dtype=np.float32)
+        valid_mask[s:e] = np.asarray(root["valid_mask"][s:e], dtype=bool)
+        dc_excl[s:e] = np.asarray(root["dc_exclusion_mask"][s:e], dtype=bool)
+        parcel_mask[s:e] = np.asarray(root["parcel_mask"][s:e], dtype=np.uint8)
+        met[s:e] = np.asarray(root["met"][s:e], dtype=np.float32)
+
+    return Grid30Cache(
+        surf=surf,
+        lst_c=lst_c,
+        valid_mask=valid_mask,
+        dc_exclusion_mask=dc_excl,
+        parcel_mask=parcel_mask,
+        met=met,
+        chip_ids=[str(x) for x in root["chip_id"][:]],
+        populations=[str(x) for x in root["population"][:]],
+        metros=[str(x) for x in root["metro"][:]],
+    )
+
+
 def compute_grid30_norm_stats(
     zarr_path: Path,
     indices: Sequence[int],
     max_chips: int = 512,
     batch_size: int = 64,
+    cache: Grid30Cache | None = None,
 ) -> NormStats:
     """Compute channel mean/std in low-RAM batches from valid, DC-excluded pixels."""
-    root = zarr.open_group(str(zarr_path), mode="r")
     idx_arr = np.asarray(list(indices), dtype=int)
     if len(idx_arr) > max_chips:
         step = np.linspace(0, len(idx_arr) - 1, num=max_chips, dtype=int)
         idx_arr = idx_arr[step]
 
-    surf_arr = root["surf"]
-    valid_arr = root["valid_mask"]
-    excl_arr = root["dc_exclusion_mask"]
-    met_arr = root["met"]
+    if cache is not None:
+        c = int(cache.surf.shape[1])
+    else:
+        root = zarr.open_group(str(zarr_path), mode="r")
+        surf_arr = root["surf"]
+        valid_arr = root["valid_mask"]
+        excl_arr = root["dc_exclusion_mask"]
+        met_arr = root["met"]
+        c = int(surf_arr.shape[1])
 
-    c = int(surf_arr.shape[1])
     ch_sum = np.zeros(c, dtype=np.float64)
     ch_sq = np.zeros(c, dtype=np.float64)
     ch_cnt = np.zeros(c, dtype=np.int64)
@@ -88,11 +144,16 @@ def compute_grid30_norm_stats(
 
     for start in range(0, len(idx_arr), batch_size):
         b_idx = idx_arr[start : start + batch_size]
-        surf_b = np.asarray(surf_arr.get_orthogonal_selection((b_idx, slice(None), slice(None), slice(None))), dtype=np.float32)
-        mask_b = np.asarray(valid_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool) & np.asarray(
-            excl_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool
-        )
-        met_parts.append(np.asarray(met_arr.get_orthogonal_selection((b_idx, slice(None))), dtype=np.float32))
+        if cache is not None:
+            surf_b = cache.surf[b_idx].astype(np.float32)
+            mask_b = cache.valid_mask[b_idx] & cache.dc_exclusion_mask[b_idx]
+            met_parts.append(cache.met[b_idx])
+        else:
+            surf_b = np.asarray(surf_arr.get_orthogonal_selection((b_idx, slice(None), slice(None), slice(None))), dtype=np.float32)
+            mask_b = np.asarray(valid_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool) & np.asarray(
+                excl_arr.get_orthogonal_selection((b_idx, slice(None), slice(None))), dtype=bool
+            )
+            met_parts.append(np.asarray(met_arr.get_orthogonal_selection((b_idx, slice(None))), dtype=np.float32))
         for ch in range(c):
             vals = surf_b[:, ch][mask_b]
             vals = vals[np.isfinite(vals)].astype(np.float64)
@@ -129,16 +190,23 @@ class CounterfactualDataset(Dataset):
         augment: bool = False,
         apply_dc_exclusion: bool = True,
         seed: int = 42,
+        cache: Grid30Cache | None = None,
     ):
         self.zarr_path = str(zarr_path)
-        root = zarr.open_group(self.zarr_path, mode="r")
         self.indices = [int(i) for i in indices]
         self.norm = norm_stats
         self.augment = augment
         self.apply_dc_exclusion = apply_dc_exclusion
-        self._chip_ids = [str(x) for x in root["chip_id"][:]]
-        self._populations = [str(x) for x in root["population"][:]]
-        self._metros = [str(x) for x in root["metro"][:]]
+        self._cache = cache
+        if cache is not None:
+            self._chip_ids = cache.chip_ids
+            self._populations = cache.populations
+            self._metros = cache.metros
+        else:
+            root = zarr.open_group(self.zarr_path, mode="r")
+            self._chip_ids = [str(x) for x in root["chip_id"][:]]
+            self._populations = [str(x) for x in root["population"][:]]
+            self._metros = [str(x) for x in root["metro"][:]]
         self._arrays: dict[str, Any] | None = None
 
     def _ensure_open(self) -> dict[str, Any]:
@@ -159,13 +227,21 @@ class CounterfactualDataset(Dataset):
 
     def __getitem__(self, item: int) -> dict[str, Any]:
         idx = self.indices[item]
-        arrs = self._ensure_open()
-        surf = np.asarray(arrs["surf"][idx], dtype=np.float32)
-        lst_c = np.asarray(arrs["lst_c"][idx], dtype=np.float32)
-        valid = np.asarray(arrs["valid_mask"][idx], dtype=bool)
-        dc_excl = np.asarray(arrs["dc_exclusion_mask"][idx], dtype=bool)
-        parcel_mask = np.asarray(arrs["parcel_mask"][idx], dtype=np.uint8)
-        met = np.asarray(arrs["met"][idx], dtype=np.float32).copy()
+        if self._cache is not None:
+            surf = self._cache.surf[idx].astype(np.float32)
+            lst_c = self._cache.lst_c[idx]
+            valid = self._cache.valid_mask[idx]
+            dc_excl = self._cache.dc_exclusion_mask[idx]
+            parcel_mask = self._cache.parcel_mask[idx]
+            met = self._cache.met[idx].copy()
+        else:
+            arrs = self._ensure_open()
+            surf = np.asarray(arrs["surf"][idx], dtype=np.float32)
+            lst_c = np.asarray(arrs["lst_c"][idx], dtype=np.float32)
+            valid = np.asarray(arrs["valid_mask"][idx], dtype=bool)
+            dc_excl = np.asarray(arrs["dc_exclusion_mask"][idx], dtype=bool)
+            parcel_mask = np.asarray(arrs["parcel_mask"][idx], dtype=np.uint8)
+            met = np.asarray(arrs["met"][idx], dtype=np.float32).copy()
 
         mask = valid & dc_excl if self.apply_dc_exclusion else valid
         mask = mask & np.isfinite(lst_c)

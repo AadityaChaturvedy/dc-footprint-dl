@@ -68,3 +68,33 @@ def test_detector_and_siamese_shapes():
     out_c = ch(torch.randn(2, 8, 64, 64), torch.randn(2, 8, 64, 64))
     assert out_c["change_logits"].shape == (2, 1, 64, 64)
     assert out_c["height_delta"].shape == (2, 1, 64, 64)
+
+
+def test_grid30_ram_cache_matches_disk(tmp_path):
+    import zarr
+
+    from dcfp.data import CounterfactualDataset, compute_grid30_norm_stats, load_grid30_cache
+
+    zp = tmp_path / "mini.zarr"
+    r = zarr.open_group(str(zp), mode="w")
+    r.create_dataset("chip_id", data=np.array(["c0", "c1", "c2"]))
+    r.create_dataset("population", data=np.array(["bg", "bg", "bg"]))
+    r.create_dataset("metro", data=np.array(["M1", "M1", "M2"]))
+    rng = np.random.default_rng(1)
+    r.create_dataset("surf", data=rng.uniform(0, 10, (3, 16, 16, 16)).astype(np.float32))
+    r.create_dataset("lst_c", data=rng.uniform(25, 40, (3, 16, 16)).astype(np.float32))
+    r.create_dataset("valid_mask", data=np.ones((3, 16, 16), dtype=bool))
+    r.create_dataset("dc_exclusion_mask", data=np.ones((3, 16, 16), dtype=bool))
+    r.create_dataset("parcel_mask", data=np.zeros((3, 16, 16), dtype=np.uint8))
+    r.create_dataset("met", data=rng.normal(size=(3, 8)).astype(np.float32))
+
+    cache = load_grid30_cache(zp, batch_size=2)
+    n_disk = compute_grid30_norm_stats(zp, [0, 1, 2])
+    n_ram = compute_grid30_norm_stats(zp, [0, 1, 2], cache=cache)
+    assert np.allclose(n_disk.surf_mean, n_ram.surf_mean, atol=1e-2)
+
+    ds_disk = CounterfactualDataset(zp, [0, 1], n_disk, augment=False)
+    ds_ram = CounterfactualDataset(zp, [0, 1], n_ram, augment=False, cache=cache)
+    assert torch.allclose(ds_disk[0]["x"], ds_ram[0]["x"], atol=1e-2)
+    assert torch.allclose(ds_disk[0]["y"], ds_ram[0]["y"], atol=1e-5)
+    assert torch.allclose(ds_disk[0]["met"], ds_ram[0]["met"], atol=1e-5)

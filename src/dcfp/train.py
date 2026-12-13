@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import random
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from dcfp.data import (
     DetectionDataset,
     TemporalChangeDataset,
     compute_grid30_norm_stats,
+    load_grid30_cache,
 )
 from dcfp.models import (
     CounterfactualUNet,
@@ -54,7 +56,8 @@ def set_seed(seed: int) -> None:
 
 
 def _loader_kwargs(device: torch.device, cfg: dict[str, Any]) -> dict[str, Any]:
-    nw = int(cfg.get("num_workers", 4 if device.type == "cuda" else 0))
+    req_nw = int(cfg.get("num_workers", 2 if device.type == "cuda" else 0))
+    nw = min(req_nw, os.cpu_count() or 1) if req_nw > 0 else 0
     kw: dict[str, Any] = {"num_workers": nw, "pin_memory": device.type == "cuda"}
     if nw > 0:
         kw["persistent_workers"] = True
@@ -142,11 +145,32 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
     use_amp, amp_dtype, scaler = _amp_settings(device)
     non_block = device.type == "cuda"
 
+    preload = bool(cfg.get("preload_ram", device.type == "cuda"))
+    cache = load_grid30_cache(zarr_path) if preload else None
+    if cache is not None:
+        logger.info("Preloaded Grid-30 cube into RAM (%d chips, %.2f GB surf float16)", len(cache.chip_ids), cache.surf.nbytes / 1e9)
+
+    resume = bool(cfg.get("resume", True))
+    metrics_file = out_dir / "metrics.json"
+    done_map: dict[str, Any] = {}
+    if resume and metrics_file.exists():
+        try:
+            prev = json.loads(metrics_file.read_text(encoding="utf-8"))
+            done_map = {f["fold"]: f for f in prev.get("folds", []) if "fold" in f}
+        except Exception:
+            done_map = {}
+
     fold_results = []
     for fold_name, tr_idx, va_idx in folds:
-        norm = compute_grid30_norm_stats(zarr_path, tr_idx)
-        tr_ds = CounterfactualDataset(zarr_path, tr_idx, norm, augment=True, apply_dc_exclusion=True, seed=int(cfg.get("seed", 42)))
-        va_ds = CounterfactualDataset(zarr_path, va_idx, norm, augment=False, apply_dc_exclusion=True)
+        ckpt_path = out_dir / f"model_{fold_name}.pt"
+        if resume and fold_name in done_map and ckpt_path.exists():
+            logger.info("[%s] Resuming: skipping completed fold found in metrics.json + %s", fold_name, ckpt_path.name)
+            fold_results.append(done_map[fold_name])
+            continue
+
+        norm = compute_grid30_norm_stats(zarr_path, tr_idx, cache=cache)
+        tr_ds = CounterfactualDataset(zarr_path, tr_idx, norm, augment=True, apply_dc_exclusion=True, seed=int(cfg.get("seed", 42)), cache=cache)
+        va_ds = CounterfactualDataset(zarr_path, va_idx, norm, augment=False, apply_dc_exclusion=True, cache=cache)
         bs = int(cfg.get("batch_size", 8))
         tr_loader = DataLoader(tr_ds, batch_size=bs, shuffle=True, **dl_kw)
         va_loader = DataLoader(va_ds, batch_size=bs, shuffle=False, **dl_kw)
@@ -159,14 +183,18 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
             pretrained=bool(cfg.get("pretrained", False)),
             lora_r=int(cfg.get("lora_r", 8)),
         ).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 3e-4)), weight_decay=1e-4)
-        beta = float(cfg.get("beta_nll", 0.5))
+        lr = float(cfg.get("lr", 3e-4))
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
         epochs = int(cfg.get("epochs", 5))
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.01)
+        beta = float(cfg.get("beta_nll", 0.5))
+        patience = int(cfg.get("early_stop_patience", 0))
+        min_epochs = min(epochs, int(cfg.get("min_epochs", 10)))
 
         history = []
         best_val_rmse = float("inf")
         best_metrics: dict[str, float] = {}
-        ckpt_path = out_dir / f"model_{fold_name}.pt"
+        no_improve = 0
 
         for ep in range(1, epochs + 1):
             model.train()
@@ -194,20 +222,32 @@ def _train_module_a_torch(cfg: dict[str, Any], out_dir: Path, device: torch.devi
                 tr_loss_sum += float(loss.item()) * px
                 tr_px += px
 
+            scheduler.step()
             val_m = _eval_counterfactual(model, va_loader, device, beta=beta, use_amp=use_amp, amp_dtype=amp_dtype)
             tr_loss = tr_loss_sum / max(1.0, tr_px)
             history.append({"epoch": ep, "train_nll": round(tr_loss, 4), **{f"val_{k}": round(v, 4) for k, v in val_m.items()}})
             logger.info("[%s ep %d/%d] train_nll=%.4f val_rmse=%.3f val_r2=%.3f cov90=%.3f", fold_name, ep, epochs, tr_loss, val_m["rmse"], val_m["r2"], val_m["cov90"])
-            if np.isfinite(val_m["rmse"]) and val_m["rmse"] < best_val_rmse:
+            if np.isfinite(val_m["rmse"]) and val_m["rmse"] < best_val_rmse - 1e-4:
                 best_val_rmse = val_m["rmse"]
                 best_metrics = val_m
+                no_improve = 0
                 torch.save({"model": model.state_dict(), "norm": norm.to_dict(), "cfg": cfg}, ckpt_path)
+            else:
+                no_improve += 1
+
+            if patience > 0 and ep >= min_epochs and no_improve >= patience:
+                logger.info("[%s] Early stopping at ep %d (best val_rmse=%.3f)", fold_name, ep, best_val_rmse)
+                break
 
         if not ckpt_path.exists():
             torch.save({"model": model.state_dict(), "norm": norm.to_dict(), "cfg": cfg}, ckpt_path)
             best_metrics = history[-1] if history else {}
 
         fold_results.append({"fold": fold_name, "n_train": int(len(tr_idx)), "n_val": int(len(va_idx)), "best": best_metrics, "history": history})
+        metrics_file.write_text(
+            json.dumps({"module": "A_counterfactual", "device": str(device), "folds": fold_results}, indent=2),
+            encoding="utf-8",
+        )
 
     return {"module": "A_counterfactual", "device": str(device), "folds": fold_results}
 
@@ -317,12 +357,16 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
     va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 4)), shuffle=False, **dl_kw)
 
     model = DCDetector(in_chans=in_chans, encoder=str(cfg.get("encoder", "scratch"))).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 3e-4)), weight_decay=1e-4)
+    lr = float(cfg.get("lr", 3e-4))
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     use_amp, amp_dtype, scaler = _amp_settings(device)
     non_block = device.type == "cuda"
 
     epochs = int(cfg.get("epochs", 5))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.01)
+    patience = int(cfg.get("early_stop_patience", 0))
     best_iou = -1.0
+    no_improve = 0
     history = []
     for ep in range(1, epochs + 1):
         model.train()
@@ -342,6 +386,7 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
                 loss.backward()
                 opt.step()
             tr_loss += float(loss.item())
+        scheduler.step()
         model.eval()
         va_loss, dc_inter, dc_union = 0.0, 0.0, 0.0
         with torch.no_grad():
@@ -359,9 +404,15 @@ def _train_module_b(cfg: dict[str, Any], out_dir: Path, device: torch.device) ->
         va_avg = va_loss / max(1, len(va_loader))
         logger.info("[detector ep %d/%d] train_loss=%.4f val_loss=%.4f val_dc_iou=%.4f", ep, epochs, tr_avg, va_avg, iou_dc)
         history.append({"epoch": ep, "train_loss": tr_avg, "val_loss": va_avg, "val_dc_iou": iou_dc})
-        if iou_dc >= best_iou:
+        if iou_dc > best_iou + 1e-4:
             best_iou = iou_dc
+            no_improve = 0
             torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "detector.pt")
+        else:
+            no_improve += 1
+        if patience > 0 and ep >= min(epochs, 10) and no_improve >= patience:
+            logger.info("[detector] Early stopping at ep %d (best val_dc_iou=%.4f)", ep, best_iou)
+            break
     return {"module": "B_detector", "in_chans": in_chans, "history": history}
 
 

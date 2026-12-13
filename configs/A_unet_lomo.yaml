@@ -9,7 +9,12 @@ encoder: timm_resnet50
 pretrained: true
 in_chans: 16
 met_dim: 8
-batch_size: 16
-epochs: 40
+batch_size: 32
+epochs: 35
+early_stop_patience: 8
+min_epochs: 10
+preload_ram: true
+num_workers: 2
+resume: true
 lr: 0.0003
 beta_nll: 0.5

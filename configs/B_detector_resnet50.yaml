@@ -5,8 +5,10 @@ output_dir: /content/drive/MyDrive/dc-footprint-dl/outputs/B_detector_resnet50
 device: auto
 seed: 42
 encoder: timm_resnet50
-batch_size: 8
-epochs: 40
+batch_size: 16
+epochs: 35
+early_stop_patience: 10
+num_workers: 2
 lr: 0.0003
 modalities:
   use_s2: true
