@@ -130,6 +130,21 @@ def run_staggered_event_study(
     df["rel_year"] = -999
     df.loc[has_treat, "rel_year"] = (df.loc[has_treat, time_col] - df.loc[has_treat, treat_year_col].astype(int)).clip(lower=min_rel, upper=max_rel)
 
+    # Drop always-treated (0 pre obs) and singleton-FE units (1 pre obs) plus years with no untreated obs
+    n_units_before = int(df[unit_col].nunique())
+    while True:
+        pre = df[df["post"] == 0]
+        keep_u = pre.groupby(unit_col).size()
+        keep_u = keep_u[keep_u >= 2].index
+        keep_t = pre[pre[unit_col].isin(keep_u)].groupby(time_col).size()
+        keep_t = keep_t[keep_t >= 1].index
+        sub = df[df[unit_col].isin(keep_u) & df[time_col].isin(keep_t)]
+        if len(sub) == len(df):
+            break
+        df = sub.copy()
+    n_dropped = n_units_before - int(df[unit_col].nunique())
+    df["_unit_id"] = pd.factorize(df[unit_col])[0].astype("int64")
+
     if df[unit_col].nunique() < 4 or len(df) < 20 or int(df["post"].sum()) < 3:
         return {"outcome": outcome_col, "status": "insufficient_observations", "n_obs": int(len(df))}
 
@@ -198,6 +213,7 @@ def run_staggered_event_study(
         "outcome": outcome_col,
         "status": "success",
         "n_units": int(df[unit_col].nunique()),
+        "n_units_dropped_pre_filter": n_dropped,
         "n_obs": int(len(df)),
         "static_att": {
             "estimate": round(att, 4),

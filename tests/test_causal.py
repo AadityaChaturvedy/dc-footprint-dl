@@ -25,3 +25,20 @@ def test_staggered_did2s_recovers_treatment_effect():
 
     mk = mann_kendall_theil_sen([2019, 2020, 2021, 2022, 2023], [0.1, 0.3, 0.5, 0.7, 0.9])
     assert abs(mk["theil_sen_slope_per_yr"] - 0.2) < 1e-6
+
+
+def test_staggered_did2s_drops_always_treated_and_singletons():
+    rng = np.random.default_rng(11)
+    rows = []
+    # Mix of always-treated (2017), 1-pre-year singleton (2020), staggered (2021-2023), and not-yet-treated (2025)
+    cohorts = [2017] * 6 + [2020] * 4 + [2021] * 6 + [2022] * 6 + [2023] * 6 + [2025] * 6
+    for i, comm_yr in enumerate(cohorts):
+        for yr in range(2019, 2025):
+            post = int(yr >= comm_yr)
+            y = 1.0 + 0.05 * i + 0.2 * (yr - 2019) + (1.2 * post) + rng.normal(0.0, 0.1)
+            rows.append({"site_id": f"s_{i:02d}", "year": yr, "commissioning_year": comm_yr, "metric": y})
+    res = run_staggered_event_study(pd.DataFrame(rows), outcome_col="metric")
+    assert res["status"] == "success"
+    assert res["n_units_dropped_pre_filter"] == 10
+    assert res["n_units"] == 24
+    assert 0.9 <= res["static_att"]["estimate"] <= 1.5
