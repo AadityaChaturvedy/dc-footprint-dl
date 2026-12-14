@@ -301,7 +301,11 @@ def evaluate_thermal(
     mde_rows: list[dict[str, Any]] = []
     bg_pos = np.where(pops[sel_idx] == "background")[0]
     if run_mde and len(bg_pos) > 0 and len(cal_resids) > 0:
-        mde_pos = bg_pos[: min(len(bg_pos), max_mde_chips)]
+        mde_pos = (
+            bg_pos[np.linspace(0, len(bg_pos) - 1, num=max_mde_chips, dtype=int)]
+            if len(bg_pos) > max_mde_chips
+            else bg_pos
+        )
 
         def _mde_predict(s: np.ndarray, m: np.ndarray) -> np.ndarray:
             return _predict_chips(all_models, s, m, dev)["mu"]
