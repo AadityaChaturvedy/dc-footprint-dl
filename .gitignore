@@ -17,3 +17,8 @@ checkpoints/
 *.egg-info/
 dist/
 build/
+submission/
+~$*
+DataCentreTemperature.docx
+DataCentreTemperature.pdf
+PAPER_HANDOFF.md
